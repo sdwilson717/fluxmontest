@@ -1,0 +1,10 @@
+services:
+  fluxmon:
+    build: .
+    container_name: fluxmon
+    restart: unless-stopped
+    env_file:
+      - .env
+    volumes:
+      - ./data-master:/data/poketwo-data:ro
+      - ./data:/data/db

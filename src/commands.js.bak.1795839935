@@ -1,0 +1,603 @@
+import { getShopItems } from "./shopData.js";
+
+const PAGE_SIZE = 10;
+
+function generateHint(speciesName) {
+  return speciesName
+    .split("")
+    .map((ch, idx) => (ch === " " ? " " : idx % 2 === 0 ? ch : "_"))
+    .join(" ");
+}
+
+function extractTargetUserId(argString, mentions) {
+  if (Array.isArray(mentions) && mentions.length > 0) {
+    return mentions[0].id || mentions[0];
+  }
+  const match = argString.match(/<@!?(\d+)>|^(\d+)$/);
+  return match ? match[1] || match[2] : null;
+}
+
+export class CommandHandler {
+  constructor(engine, fluxer) {
+    this.engine = engine;
+    this.fluxer = fluxer;
+    this.paginatedMessages = new Map();
+    this.pendingReleases = new Map();
+    this.pendingTrades = new Map();
+    this.channelParentCache = new Map();
+  }
+
+  async resolveParentId(channelId, payloadParentId = null) {
+    if (payloadParentId) {
+      this.channelParentCache.set(String(channelId), String(payloadParentId));
+      return String(payloadParentId);
+    }
+    if (this.channelParentCache.has(String(channelId))) {
+      return this.channelParentCache.get(String(channelId));
+    }
+    try {
+      const ch = await this.fluxer.request("GET", `/channels/${channelId}`);
+      const resolved = ch?.parent_id ?? ch?.category_id ?? null;
+      this.channelParentCache.set(String(channelId), resolved ? String(resolved) : null);
+      return resolved ? String(resolved) : null;
+    } catch {
+      return null;
+    }
+  }
+
+  async isChannelAllowed(channelId, payloadParentId = null) {
+    const allowedChannels = (process.env.ALLOWED_CHANNEL_IDS || "")
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const allowedCategory = (process.env.ALLOWED_CATEGORY_ID || "").trim();
+
+    if (!allowedCategory && allowedChannels.length === 0) {
+      return true;
+    }
+    if (allowedChannels.length > 0 && allowedChannels.includes(String(channelId))) {
+      return true;
+    }
+    if (allowedCategory) {
+      const parentId = await this.resolveParentId(channelId, payloadParentId);
+      if (parentId === allowedCategory) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  formatPokemonPage(user, page, filterName = "") {
+    const list = filterName
+      ? user.pokemon.filter((p) => p.name.toLowerCase().includes(filterName.toLowerCase()))
+      : user.pokemon;
+
+    if (list.length === 0) {
+      return { content: "No matching Pokémon found. Catch spawns with `!catch <name>`!" };
+    }
+
+    const totalPages = Math.max(1, Math.ceil(list.length / PAGE_SIZE));
+    const safePage = Math.min(Math.max(1, page), totalPages);
+    const slice = list.slice((safePage - 1) * PAGE_SIZE, safePage * PAGE_SIZE);
+
+    const lines = slice.map((p) => {
+      const marker = p.slot === user.selectedSlot ? " **▶**" : "";
+      const shinyTag = p.shiny ? " ✨" : "";
+      const favTag = p.favorite ? " ♥" : "";
+      return `\`#${p.slot}\` **${p.name}**${shinyTag}${favTag} — Lv. ${p.level} | ${p.ivPercent}% IV${marker}`;
+    });
+
+    return {
+      content: [
+        `**${user.username}'s Pokémon** (Page ${safePage}/${totalPages} • Total: ${list.length})`,
+        ...lines,
+        "",
+        "React with ◀ or ▶ to change pages.",
+      ].join("\n"),
+      totalPages,
+      safePage,
+    };
+  }
+
+  formatDexPage(user, page) {
+    const totalSpecies = this.engine.getTotalSpeciesCount();
+    const { rows, totalPages, safePage } = this.engine.getSpeciesPage(page, PAGE_SIZE);
+
+    const lines = rows.map((s) => {
+      const caught = user.dexCaught.has(s.dex) ? "✅" : "⬜";
+      return `${caught} **#${String(s.dex).padStart(3, "0")} ${s.name}** (${s.types})`;
+    });
+
+    return {
+      content: [
+        `**Pokédex** (${user.dexCaught.size}/${totalSpecies} caught • Page ${safePage}/${totalPages})`,
+        ...lines,
+        "",
+        "React with ◀ or ▶ to change pages.",
+      ].join("\n"),
+      totalPages,
+      safePage,
+    };
+  }
+
+  formatTradeSummary(trade) {
+    const fmtOffer = (offer) => {
+      const slotsText = offer.slots.length > 0 ? offer.slots.map((s) => `#${s}`).join(", ") : "None";
+      return `Pokémon: \`${slotsText}\` • Coins: **${offer.coins}**`;
+    };
+    return [
+      `🔄 **Trade #${trade.id}** between <@${trade.userA}> and <@${trade.userB}>`,
+      `<@${trade.userA}> offers: ${fmtOffer(trade.offerA)}`,
+      `<@${trade.userB}> offers: ${fmtOffer(trade.offerB)}`,
+      `Use \`!trade add <slot>\`, \`!trade coins <amount>\`, then \`!trade confirm\`.`,
+    ].join("\n");
+  }
+
+  async emitGameEvents(channelId, events) {
+    for (const ev of events || []) {
+      if (ev.type === "SPAWN") {
+        await this.fluxer.sendMessage(channelId, {
+          content: `🌱 **A wild Pokémon has appeared!** Guess its name with \`!catch <pokemon>\` or ask for a \`!hint\`.`,
+          embeds: [{ title: "Wild Pokémon Encounter", image: { url: ev.spawn.species.sprite_url } }],
+        });
+      } else if (ev.type === "LEVEL_UP") {
+        await this.fluxer.sendMessage(
+          channelId,
+          `🎉 <@${ev.userId}>'s **${ev.pokemon.name}** reached **Level ${ev.pokemon.level}**! (+10 Pokécoins)`
+        );
+      } else if (ev.type === "EVOLVE") {
+        await this.fluxer.sendMessage(
+          channelId,
+          `✨ <@${ev.userId}>'s **${ev.oldName}** evolved into **${ev.pokemon.name}**!`
+        );
+      }
+    }
+  }
+
+  async handleMessage(msg) {
+    if (!msg.author || msg.author.bot) return;
+    const channelId = msg.channel_id;
+    const allowed = await this.isChannelAllowed(channelId, msg.parent_id ?? msg.category_id);
+    if (!allowed) return;
+
+    const userId = msg.author.id;
+    const username = msg.author.username || "Trainer";
+    const content = (msg.content || "").trim();
+
+    if (!content.startsWith("!")) {
+      const events = this.engine.registerChatMessage(channelId, userId, username);
+      await this.emitGameEvents(channelId, events);
+      return;
+    }
+
+    const withoutPrefix = content.slice(1).trim();
+    const [rawCmd, ...rest] = withoutPrefix.split(/\s+/);
+    const cmd = (rawCmd || "").toLowerCase();
+    const argString = rest.join(" ").trim();
+    const user = this.engine.ensureUser(userId, username);
+
+    switch (cmd) {
+      case "help": {
+        await this.fluxer.sendMessage(
+          channelId,
+          [
+            "**Fluxmon Commands**",
+            "`!catch <name>` • `!hint` • `!p` / `!pokemon [name]` • `!i` / `!info [slot]`",
+            "`!s` / `!select <slot>` • `!d` / `!dex [page]` • `!release <slot>` • `!bal`",
+            "`!shop` • `!buy <item>` • `!items` • `!use <item>`",
+            "`!trade <@user|id>` • `!trade add <slot>` • `!trade coins <n>` • `!trade confirm` • `!trade cancel`",
+          ].join("\n")
+        );
+        break;
+      }
+
+      case "catch":
+      case "c": {
+        if (!argString) {
+          await this.fluxer.sendMessage(channelId, "Usage: `!catch <pokemon name>`");
+          return;
+        }
+        const res = this.engine.attemptCatch(channelId, userId, username, argString);
+        if (!res.ok && res.reason === "NO_SPAWN") {
+          await this.fluxer.sendMessage(channelId, "There is no wild Pokémon here right now.");
+          return;
+        }
+        if (!res.ok && res.reason === "WRONG_NAME") {
+          await this.fluxer.sendMessage(channelId, "That is not the right Pokémon name! Try `!hint`.");
+          return;
+        }
+        const p = res.caught;
+        await this.fluxer.sendMessage(
+          channelId,
+          `🎉 Congratulations <@${userId}>! You caught a **Level ${p.level} ${p.name}**${p.shiny ? " ✨ (SHINY!)" : ""} (\`${p.ivPercent}%\` IV) and earned **+${res.coinsEarned} Pokécoins**!`
+        );
+        break;
+      }
+
+      case "hint":
+      case "h": {
+        const spawn = this.engine.activeSpawns.get(channelId);
+        if (!spawn) {
+          await this.fluxer.sendMessage(channelId, "No wild Pokémon is active in this channel.");
+          return;
+        }
+        await this.fluxer.sendMessage(channelId, `💡 Hint: \`${generateHint(spawn.species.name)}\``);
+        break;
+      }
+
+      case "p":
+      case "pokemon": {
+        const pageData = this.formatPokemonPage(user, 1, argString);
+        const sent = await this.fluxer.sendMessage(channelId, pageData.content);
+        if (pageData.totalPages > 1 && sent?.id) {
+          this.paginatedMessages.set(sent.id, {
+            type: "POKEMON_LIST",
+            channelId,
+            userId,
+            page: pageData.safePage,
+            filterName: argString,
+          });
+          await this.fluxer.addReaction(channelId, sent.id, "◀");
+          await this.fluxer.addReaction(channelId, sent.id, "▶");
+        }
+        break;
+      }
+
+      case "i":
+      case "info": {
+        const targetSlot = argString ? Number(argString) : user.selectedSlot;
+        const poke = user.pokemon.find((p) => p.slot === targetSlot);
+        if (!poke) {
+          await this.fluxer.sendMessage(channelId, "Could not find that Pokémon.");
+          return;
+        }
+        const { hp, atk, def, spAtk, spDef, spd } = poke.ivs;
+        await this.fluxer.sendMessage(
+          channelId,
+          [
+            `**Level ${poke.level} ${poke.name}**${poke.shiny ? " ✨" : ""} (\`#${poke.slot}\`)${poke.xpBlocked ? " [XP Blocked]" : ""}`,
+            `XP: \`${poke.xp}/${poke.level * 50}\` • Total IV: **${poke.ivPercent}%**`,
+            `HP: \`${hp}/31\` | Atk: \`${atk}/31\` | Def: \`${def}/31\``,
+            `Sp. Atk: \`${spAtk}/31\` | Sp. Def: \`${spDef}/31\` | Spd: \`${spd}/31\``,
+          ].join("\n")
+        );
+        break;
+      }
+
+      case "s":
+      case "select": {
+        const slot = Number(argString);
+        const poke = user.pokemon.find((p) => p.slot === slot);
+        if (!poke) {
+          await this.fluxer.sendMessage(channelId, "Invalid Pokémon slot. Check `!p`.");
+          return;
+        }
+        this.engine.db.prepare(`UPDATE users SET selected_slot = ? WHERE user_id = ?`).run(poke.slot, userId);
+        await this.fluxer.sendMessage(channelId, `✅ Selected **Level ${poke.level} ${poke.name}** (\`#${poke.slot}\`).`);
+        break;
+      }
+
+      case "d":
+      case "dex": {
+        const startPage = argString && !Number.isNaN(Number(argString)) ? Number(argString) : 1;
+        const pageData = this.formatDexPage(user, startPage);
+        const sent = await this.fluxer.sendMessage(channelId, pageData.content);
+        if (sent?.id) {
+          this.paginatedMessages.set(sent.id, {
+            type: "DEX",
+            channelId,
+            userId,
+            page: pageData.safePage,
+          });
+          await this.fluxer.addReaction(channelId, sent.id, "◀");
+          await this.fluxer.addReaction(channelId, sent.id, "▶");
+        }
+        break;
+      }
+
+      case "release": {
+        const slot = Number(argString);
+        const poke = user.pokemon.find((p) => p.slot === slot);
+        if (!poke) {
+          await this.fluxer.sendMessage(channelId, "Pokémon not found.");
+          return;
+        }
+        if (poke.favorite) {
+          await this.fluxer.sendMessage(channelId, "That Pokémon is favorited and protected.");
+          return;
+        }
+        const prompt = await this.fluxer.sendMessage(
+          channelId,
+          `Release **Level ${poke.level} ${poke.name}** (\`#${poke.slot}\`) for **15 Pokécoins**? React with ✅ or ❌.`
+        );
+        if (prompt?.id) {
+          this.pendingReleases.set(prompt.id, { channelId, userId, slot: poke.slot });
+          await this.fluxer.addReaction(channelId, prompt.id, "✅");
+          await this.fluxer.addReaction(channelId, prompt.id, "❌");
+        }
+        break;
+      }
+
+      case "bal":
+      case "balance": {
+        await this.fluxer.sendMessage(
+          channelId,
+          `💰 **${user.username}** — **${user.coins}** Pokécoins • **${user.shards}** Shards${user.shinyCharmActive ? " • ✨ Shiny Charm Active" : ""}`
+        );
+        break;
+      }
+
+      case "shop": {
+        const items = getShopItems(this.engine.db).slice(0, 15);
+        const lines = items.map(
+          (item) => `• **${item.name}** — **${item.price}** Pokécoins: ${item.description}`
+        );
+        await this.fluxer.sendMessage(
+          channelId,
+          [`🛒 **Poké Mart** (Balance: **${user.coins}** Pokécoins)`, ...lines, "Buy with `!buy <item name>`."].join("\n")
+        );
+        break;
+      }
+
+      case "buy": {
+        if (!argString) {
+          await this.fluxer.sendMessage(channelId, "Usage: `!buy <item name>`");
+          return;
+        }
+        const res = this.engine.buyItem(userId, username, argString);
+        if (!res.ok && res.reason === "UNKNOWN_ITEM") {
+          await this.fluxer.sendMessage(channelId, "Unknown item. Check `!shop`.");
+          return;
+        }
+        if (!res.ok && res.reason === "INSUFFICIENT_COINS") {
+          await this.fluxer.sendMessage(
+            channelId,
+            `You need **${res.item.price}** Pokécoins for **${res.item.name}**, but you have **${res.coins}**.`
+          );
+          return;
+        }
+        await this.fluxer.sendMessage(
+          channelId,
+          `✅ Bought **${res.item.name}** for **${res.item.price}** Pokécoins! (${res.remainingCoins} left — use with \`!use ${res.item.name}\`)`
+        );
+        break;
+      }
+
+      case "items":
+      case "bag": {
+        const entries = Object.entries(user.items);
+        if (entries.length === 0) {
+          await this.fluxer.sendMessage(channelId, "Your bag is empty. Browse items with `!shop`.");
+          return;
+        }
+        const catalog = getShopItems(this.engine.db);
+        const lines = entries.map(([id, qty]) => {
+          const item = catalog.find((i) => i.id === id);
+          return `• **${item ? item.name : id}** ×${qty}`;
+        });
+        await this.fluxer.sendMessage(channelId, [`🎒 **${user.username}'s Bag**`, ...lines].join("\n"));
+        break;
+      }
+
+      case "use": {
+        if (!argString) {
+          await this.fluxer.sendMessage(channelId, "Usage: `!use <item name>`");
+          return;
+        }
+        const res = this.engine.useItem(channelId, userId, username, argString);
+        if (!res.ok && res.reason === "UNKNOWN_ITEM") {
+          await this.fluxer.sendMessage(channelId, "Unknown item.");
+          return;
+        }
+        if (!res.ok && res.reason === "NO_ITEM") {
+          await this.fluxer.sendMessage(channelId, `You don't have any **${res.item.name}** in your bag.`);
+          return;
+        }
+        if (!res.ok && res.reason === "NO_SELECTED_POKEMON") {
+          await this.fluxer.sendMessage(channelId, "Select a Pokémon first with `!select <slot>`.");
+          return;
+        }
+        if (!res.ok && res.reason === "UNSUPPORTED_ITEM") {
+          await this.fluxer.sendMessage(
+            channelId,
+            `**${res.item.name}** is in your bag, but has no active effect handler yet.`
+          );
+          return;
+        }
+        await this.fluxer.sendMessage(channelId, res.message);
+        await this.emitGameEvents(channelId, res.events);
+        break;
+      }
+
+      case "trade": {
+        const [subRaw, ...subRest] = argString.split(/\s+/);
+        const sub = (subRaw || "").toLowerCase();
+        const subArg = subRest.join(" ").trim();
+
+        if (!sub) {
+          const active = this.engine.getActiveTradeForUser(userId);
+          if (!active) {
+            await this.fluxer.sendMessage(
+              channelId,
+              "Usage: `!trade <@user|id>`, `!trade add <slot>`, `!trade coins <n>`, `!trade confirm`, or `!trade cancel`"
+            );
+            return;
+          }
+          await this.fluxer.sendMessage(channelId, this.formatTradeSummary(active));
+          return;
+        }
+
+        if (sub === "add") {
+          const res = this.engine.addTradePokemon(userId, Number(subArg));
+          if (!res.ok) {
+            await this.fluxer.sendMessage(channelId, `Could not add Pokémon (${res.reason}).`);
+            return;
+          }
+          await this.fluxer.sendMessage(
+            channelId,
+            `Added **${res.pokemon.name}** (\`#${res.pokemon.slot}\`) to trade.\n${this.formatTradeSummary(res.trade)}`
+          );
+          return;
+        }
+
+        if (sub === "coins") {
+          const res = this.engine.setTradeCoins(userId, Number(subArg));
+          if (!res.ok) {
+            await this.fluxer.sendMessage(channelId, `Could not set coins (${res.reason}).`);
+            return;
+          }
+          await this.fluxer.sendMessage(
+            channelId,
+            `Set coin offer to **${Number(subArg)}**.\n${this.formatTradeSummary(res.trade)}`
+          );
+          return;
+        }
+
+        if (sub === "cancel") {
+          const cancelled = this.engine.cancelTradeForUser(userId);
+          if (!cancelled) {
+            await this.fluxer.sendMessage(channelId, "You are not in an active trade.");
+            return;
+          }
+          await this.fluxer.sendMessage(channelId, `❌ Trade #${cancelled.id} cancelled.`);
+          return;
+        }
+
+        if (sub === "confirm") {
+          const active = this.engine.getActiveTradeForUser(userId);
+          if (!active) {
+            await this.fluxer.sendMessage(channelId, "You are not in an active trade.");
+            return;
+          }
+          const prompt = await this.fluxer.sendMessage(
+            channelId,
+            `${this.formatTradeSummary(active)}\n\nBoth <@${active.userA}> and <@${active.userB}> must react with ✅ to finalize (or ❌ to abort).`
+          );
+          if (prompt?.id) {
+            this.pendingTrades.set(prompt.id, {
+              channelId,
+              tradeId: active.id,
+              confirmedUsers: new Set(),
+            });
+            await this.fluxer.addReaction(channelId, prompt.id, "✅");
+            await this.fluxer.addReaction(channelId, prompt.id, "❌");
+          }
+          return;
+        }
+
+        const targetId = extractTargetUserId(`${sub} ${subArg}`, msg.mentions);
+        if (!targetId) {
+          await this.fluxer.sendMessage(channelId, "Mention a user or provide their user ID: `!trade @user`");
+          return;
+        }
+        const started = this.engine.startTrade(channelId, userId, targetId);
+        if (!started.ok) {
+          await this.fluxer.sendMessage(
+            channelId,
+            started.reason === "SELF_TRADE"
+              ? "You cannot trade with yourself."
+              : "One of you is already in an active trade."
+          );
+          return;
+        }
+        await this.fluxer.sendMessage(channelId, this.formatTradeSummary(started.trade));
+        break;
+      }
+    }
+  }
+
+  async handleReactionAdd({ channel_id: channelId, message_id: messageId, user_id: userId, emoji }) {
+    const allowed = await this.isChannelAllowed(channelId);
+    if (!allowed) return;
+
+    const emojiName = typeof emoji === "string" ? emoji : emoji?.name;
+
+    const pager = this.paginatedMessages.get(messageId);
+    if (pager && pager.userId === userId) {
+      if (emojiName === "◀") pager.page -= 1;
+      else if (emojiName === "▶") pager.page += 1;
+      else return;
+
+      const user = this.engine.ensureUser(userId);
+      const updated =
+        pager.type === "POKEMON_LIST"
+          ? this.formatPokemonPage(user, pager.page, pager.filterName)
+          : this.formatDexPage(user, pager.page);
+
+      pager.page = updated.safePage;
+      await this.fluxer.editMessage(channelId, messageId, updated.content);
+      return;
+    }
+
+    const release = this.pendingReleases.get(messageId);
+    if (release && release.userId === userId) {
+      this.pendingReleases.delete(messageId);
+      if (emojiName === "✅") {
+        const tx = this.engine.db.transaction(() => {
+          const row = this.engine.db
+            .prepare(`SELECT id, name, slot FROM pokemon WHERE user_id = ? AND slot = ?`)
+            .get(userId, release.slot);
+          if (!row) return null;
+          this.engine.db.prepare(`DELETE FROM pokemon WHERE id = ?`).run(row.id);
+          this.engine.db.prepare(`UPDATE users SET coins = coins + 15 WHERE user_id = ?`).run(userId);
+          const u = this.engine.db.prepare(`SELECT selected_slot FROM users WHERE user_id = ?`).get(userId);
+          if (u.selected_slot === row.slot) {
+            const nextPoke = this.engine.db
+              .prepare(`SELECT slot FROM pokemon WHERE user_id = ? ORDER BY slot ASC LIMIT 1`)
+              .get(userId);
+            this.engine.db
+              .prepare(`UPDATE users SET selected_slot = ? WHERE user_id = ?`)
+              .run(nextPoke ? nextPoke.slot : null, userId);
+          }
+          return row;
+        });
+
+        const deleted = tx();
+        if (deleted) {
+          await this.fluxer.editMessage(
+            channelId,
+            messageId,
+            `Released **${deleted.name}** (\`#${deleted.slot}\`) and received **+15 Pokécoins**.`
+          );
+        }
+      } else if (emojiName === "❌") {
+        await this.fluxer.editMessage(channelId, messageId, "Release cancelled.");
+      }
+      return;
+    }
+
+    const pendingTrade = this.pendingTrades.get(messageId);
+    if (pendingTrade) {
+      const trade = this.engine.trades.get(pendingTrade.tradeId);
+      if (!trade) return;
+      if (userId !== trade.userA && userId !== trade.userB) return;
+
+      if (emojiName === "❌") {
+        this.pendingTrades.delete(messageId);
+        this.engine.cancelTradeForUser(userId);
+        await this.fluxer.editMessage(channelId, messageId, `❌ Trade #${trade.id} cancelled.`);
+        return;
+      }
+
+      if (emojiName === "✅") {
+        pendingTrade.confirmedUsers.add(userId);
+        if (
+          pendingTrade.confirmedUsers.has(trade.userA) &&
+          pendingTrade.confirmedUsers.has(trade.userB)
+        ) {
+          this.pendingTrades.delete(messageId);
+          const result = this.engine.executeTrade(trade.id);
+          if (!result.ok) {
+            await this.fluxer.editMessage(channelId, messageId, `⚠️ Trade #${trade.id} failed (${result.reason}).`);
+            return;
+          }
+          await this.fluxer.editMessage(
+            channelId,
+            messageId,
+            `✅ **Trade #${trade.id} complete!** <@${trade.userA}> and <@${trade.userB}> swapped their offers.`
+          );
+        }
+      }
+    }
+  }
+}

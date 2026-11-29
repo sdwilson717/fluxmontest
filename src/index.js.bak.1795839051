@@ -1,0 +1,96 @@
+import "dotenv/config";
+import WebSocket from "ws";
+import { initDatabase } from "./db.js";
+import { GameEngine } from "./gameEngine.js";
+import { FluxerRestClient } from "./fluxerClient.js";
+import { CommandHandler } from "./commands.js";
+
+const token = process.env.FLUXER_BOT_TOKEN;
+const gatewayUrl =
+  process.env.FLUXER_GATEWAY_URL || "wss://fluxer.wilsonserver.xyz/gateway?v=1&encoding=json";
+const apiBase = process.env.FLUXER_API_BASE || "https://fluxer.wilsonserver.xyz/api/v1";
+const dataDir = process.env.POKETWO_DATA_DIR || "/data/poketwo-data";
+const sqlitePath = process.env.SQLITE_PATH || "/data/db/fluxertwo.db";
+const spawnThreshold = Number(process.env.SPAWN_THRESHOLD || 20);
+
+if (!token) {
+  console.error("Missing FLUXER_BOT_TOKEN in environment.");
+  process.exit(1);
+}
+
+const db = initDatabase(sqlitePath, dataDir);
+const engine = new GameEngine(db, spawnThreshold);
+const fluxer = new FluxerRestClient({ token, apiBase });
+const commands = new CommandHandler(engine, fluxer);
+
+let heartbeatInterval = null;
+let sequence = null;
+
+function connectGateway() {
+  const ws = new WebSocket(gatewayUrl);
+
+  ws.on("open", () => {
+    console.log("Connected to Fluxer Gateway.");
+    const identifyPayload = {
+      op: 2,
+      d: {
+        token,
+        flags: 0,
+        properties: {
+          os: "linux",
+          browser: "fluxmon",
+          device: "fluxmon",
+        },
+      },
+    };
+    ws.send(JSON.stringify(identifyPayload));
+  });
+
+  ws.on("message", async (raw) => {
+    const text = raw.toString();
+    let payload;
+    try {
+      payload = JSON.parse(text);
+    } catch {
+      console.log("[ws] Non-JSON frame:", text);
+      return;
+    }
+
+    if (typeof payload.s === "number") sequence = payload.s;
+
+    if (payload.op !== 11 && payload.op !== 0) {
+      console.log("[ws] Control frame:", JSON.stringify(payload));
+    }
+
+    if (payload.op === 10 && payload.d?.heartbeat_interval) {
+      clearInterval(heartbeatInterval);
+      heartbeatInterval = setInterval(() => {
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ op: 1, d: sequence }));
+        }
+      }, payload.d.heartbeat_interval);
+    }
+
+    if (payload.op === 0) {
+      console.log("[ws] Dispatch event:", payload.t);
+      if (payload.t === "MESSAGE_CREATE") {
+        await commands.handleMessage(payload.d);
+      } else if (payload.t === "MESSAGE_REACTION_ADD") {
+        await commands.handleReactionAdd(payload.d);
+      }
+    }
+  });
+
+  ws.on("close", (code, reason) => {
+    clearInterval(heartbeatInterval);
+    const reasonStr = reason ? reason.toString() : "";
+    console.warn(`Fluxer Gateway closed (code=${code}, reason="${reasonStr}"); reconnecting in 3s...`);
+    setTimeout(connectGateway, 3000);
+  });
+
+  ws.on("error", (err) => {
+    console.error("Gateway error:", err.message);
+  });
+}
+
+connectGateway();
