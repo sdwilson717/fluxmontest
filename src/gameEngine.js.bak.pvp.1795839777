@@ -1,0 +1,470 @@
+import { findShopItem } from "./shopData.js";
+
+const STAT_KEYS = ["hp", "atk", "def", "spAtk", "spDef", "spd"];
+
+function mapPokemonRow(row) {
+  return {
+    id: row.id,
+    slot: row.slot,
+    speciesId: row.species_id,
+    dex: row.dex,
+    name: row.name,
+    shiny: Boolean(row.shiny),
+    level: row.level,
+    xp: row.xp,
+    ivs: {
+      hp: row.hp,
+      atk: row.atk,
+      def: row.def,
+      spAtk: row.sp_atk,
+      spDef: row.sp_def,
+      spd: row.spd,
+    },
+    ivPercent: row.iv_percent,
+    favorite: Boolean(row.favorite),
+    xpBlocked: Boolean(row.xp_blocked),
+  };
+}
+
+export class GameEngine {
+  constructor(db, spawnThreshold = 20) {
+    this.db = db;
+    this.spawnThreshold = spawnThreshold;
+    this.activeSpawns = new Map();
+    this.trades = new Map();
+    this.nextTradeId = 1;
+  }
+
+  getTotalSpeciesCount() {
+    return this.db.prepare(`SELECT COUNT(*) AS cnt FROM species`).get().cnt;
+  }
+
+  getSpeciesPage(page, pageSize = 10) {
+    const total = this.getTotalSpeciesCount();
+    const totalPages = Math.max(1, Math.ceil(total / pageSize));
+    const safePage = Math.min(Math.max(1, page), totalPages);
+    const offset = (safePage - 1) * pageSize;
+    const rows = this.db
+      .prepare(`SELECT * FROM species ORDER BY dex ASC, id ASC LIMIT ? OFFSET ?`)
+      .all(pageSize, offset);
+    return { rows, total, totalPages, safePage };
+  }
+
+  pickRandomSpecies() {
+    const candidates = this.db
+      .prepare(`SELECT * FROM species WHERE catchable = 1 AND rarity > 0`)
+      .all();
+    const pool = candidates.length > 0 ? candidates : this.db.prepare(`SELECT * FROM species`).all();
+    const totalWeight = pool.reduce((sum, s) => sum + Number(s.rarity || 1), 0);
+    let roll = Math.random() * totalWeight;
+    for (const sp of pool) {
+      roll -= Number(sp.rarity || 1);
+      if (roll <= 0) return sp;
+    }
+    return pool[0];
+  }
+
+  matchesSpecies(speciesId, guess) {
+    const normalized = guess.trim().toLowerCase();
+    if (!normalized) return false;
+    const row = this.db
+      .prepare(
+        `SELECT 1 FROM species_aliases WHERE species_id = ? AND alias = ? LIMIT 1`
+      )
+      .get(speciesId, normalized);
+    return Boolean(row);
+  }
+
+  ensureUser(userId, username = null) {
+    this.db.prepare(`INSERT OR IGNORE INTO users (user_id, username) VALUES (?, ?)`).run(
+      userId,
+      username || "Trainer"
+    );
+    if (username) {
+      this.db.prepare(`UPDATE users SET username = ? WHERE user_id = ?`).run(username, userId);
+    }
+
+    const row = this.db.prepare(`SELECT * FROM users WHERE user_id = ?`).get(userId);
+    const pokemonRows = this.db
+      .prepare(`SELECT * FROM pokemon WHERE user_id = ? ORDER BY slot ASC`)
+      .all(userId);
+    const dexRows = this.db.prepare(`SELECT dex FROM dex_caught WHERE user_id = ?`).all(userId);
+    const itemRows = this.db
+      .prepare(`SELECT item_id, quantity FROM user_items WHERE user_id = ? AND quantity > 0`)
+      .all(userId);
+
+    const items = {};
+    for (const r of itemRows) items[r.item_id] = r.quantity;
+
+    return {
+      userId: row.user_id,
+      username: row.username,
+      coins: row.coins,
+      shards: row.shards,
+      selectedSlot: row.selected_slot,
+      nextSlot: row.next_slot,
+      shinyCharmActive: Boolean(row.shiny_charm_active),
+      pokemon: pokemonRows.map(mapPokemonRow),
+      dexCaught: new Set(dexRows.map((r) => r.dex)),
+      items,
+    };
+  }
+
+  getChannelState(channelId) {
+    this.db.prepare(`INSERT OR IGNORE INTO channel_state (channel_id) VALUES (?)`).run(channelId);
+    return this.db.prepare(`SELECT * FROM channel_state WHERE channel_id = ?`).get(channelId);
+  }
+
+  rollIvs() {
+    const ivs = {};
+    let sum = 0;
+    for (const stat of STAT_KEYS) {
+      const val = Math.floor(Math.random() * 32);
+      ivs[stat] = val;
+      sum += val;
+    }
+    const ivPercent = Number(((sum / (31 * 6)) * 100).toFixed(2));
+    return { ivs, ivPercent };
+  }
+
+  insertPokemonForUser(userId, species, level = 5, shiny = false) {
+    const userRow = this.db
+      .prepare(`SELECT next_slot, selected_slot FROM users WHERE user_id = ?`)
+      .get(userId);
+    const slot = userRow.next_slot;
+    const { ivs, ivPercent } = this.rollIvs();
+
+    const tx = this.db.transaction(() => {
+      this.db
+        .prepare(
+          `INSERT INTO pokemon (user_id, slot, species_id, dex, name, shiny, level, xp, hp, atk, def, sp_atk, sp_def, spd, iv_percent)
+           VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .run(
+          userId,
+          slot,
+          species.id,
+          species.dex,
+          species.name,
+          shiny ? 1 : 0,
+          level,
+          ivs.hp,
+          ivs.atk,
+          ivs.def,
+          ivs.spAtk,
+          ivs.spDef,
+          ivs.spd,
+          ivPercent
+        );
+      this.db.prepare(`UPDATE users SET next_slot = ? WHERE user_id = ?`).run(slot + 1, userId);
+      if (userRow.selected_slot === null) {
+        this.db.prepare(`UPDATE users SET selected_slot = ? WHERE user_id = ?`).run(slot, userId);
+      }
+      this.db
+        .prepare(`INSERT OR IGNORE INTO dex_caught (user_id, dex) VALUES (?, ?)`)
+        .run(userId, species.dex);
+    });
+
+    tx();
+    return this.ensureUser(userId).pokemon.find((p) => p.slot === slot);
+  }
+
+  applyLevelUp(userId, poke, events) {
+    poke.level += 1;
+    this.db.prepare(`UPDATE pokemon SET level = ?, xp = ? WHERE id = ?`).run(poke.level, poke.xp, poke.id);
+    this.db.prepare(`UPDATE users SET coins = coins + 10 WHERE user_id = ?`).run(userId);
+    events.push({ type: "LEVEL_UP", userId, pokemon: poke });
+
+    const species = this.db.prepare(`SELECT * FROM species WHERE id = ?`).get(poke.speciesId);
+    if (species?.evolves_to_species_id && species?.evolve_level && poke.level >= species.evolve_level) {
+      const nextSpecies = this.db
+        .prepare(`SELECT * FROM species WHERE id = ?`)
+        .get(species.evolves_to_species_id);
+      if (nextSpecies) {
+        const oldName = poke.name;
+        poke.speciesId = nextSpecies.id;
+        poke.dex = nextSpecies.dex;
+        poke.name = nextSpecies.name;
+        this.db
+          .prepare(`UPDATE pokemon SET species_id = ?, dex = ?, name = ? WHERE id = ?`)
+          .run(poke.speciesId, poke.dex, poke.name, poke.id);
+        this.db
+          .prepare(`INSERT OR IGNORE INTO dex_caught (user_id, dex) VALUES (?, ?)`)
+          .run(userId, nextSpecies.dex);
+        events.push({ type: "EVOLVE", userId, pokemon: poke, oldName });
+      }
+    }
+  }
+
+  pruneExpiredSpawns(maxAgeMinutes = 10) {
+const ttlMs = Math.max(1, Number(maxAgeMinutes) || 10) * 60 * 1000;
+const now = Date.now();
+for (const [cid, spawn] of this.activeSpawns.entries()) {
+  if (spawn && typeof spawn.spawnedAt === "number" && now - spawn.spawnedAt >= ttlMs) {
+    this.activeSpawns.delete(cid);
+  }
+}
+}
+
+spawnWindowPokemon(channelId, maxAgeMinutes = 10) {
+const cid = String(channelId);
+this.pruneExpiredSpawns(maxAgeMinutes);
+if (this.activeSpawns.has(cid)) return [];
+
+const ch = this.getChannelState(cid);
+if (ch.incense_spawns_left > 0) {
+  this.db
+    .prepare(`UPDATE channel_state SET incense_spawns_left = ? WHERE channel_id = ?`)
+    .run(ch.incense_spawns_left - 1, cid);
+}
+
+const species = this.pickRandomSpecies();
+const shiny = Math.random() < 1 / 4096;
+const spawn = { species, shiny, spawnedAt: Date.now() };
+this.activeSpawns.set(cid, spawn);
+return [{ type: "SPAWN", channelId: cid, spawn }];
+}
+
+registerChatMessage(channelId, userId, username) {
+    const user = this.ensureUser(userId, username);
+    const events = [];
+
+    const selected = user.pokemon.find((p) => p.slot === user.selectedSlot);
+    if (selected && !selected.xpBlocked) {
+      selected.xp += 15;
+      const xpNeeded = selected.level * 50;
+      if (selected.xp >= xpNeeded) {
+        selected.xp -= xpNeeded;
+        this.applyLevelUp(userId, selected, events);
+      } else {
+        this.db.prepare(`UPDATE pokemon SET xp = ? WHERE id = ?`).run(selected.xp, selected.id);
+      }
+    }
+
+    this.pruneExpiredSpawns(Number(process.env.SPAWN_LIFETIME_MINUTES || 10));
+    if (!this.activeSpawns.has(channelId)) {
+      const ch = this.getChannelState(channelId);
+      const effectiveThreshold =
+        ch.incense_spawns_left > 0 ? Math.min(10, this.spawnThreshold) : this.spawnThreshold;
+      const nextCount = ch.msg_count + 1;
+
+      if (nextCount >= effectiveThreshold) {
+        const nextIncense = ch.incense_spawns_left > 0 ? ch.incense_spawns_left - 1 : 0;
+        this.db
+          .prepare(`UPDATE channel_state SET msg_count = 0, incense_spawns_left = ? WHERE channel_id = ?`)
+          .run(nextIncense, channelId);
+
+        const species = this.pickRandomSpecies();
+        const shiny = Math.random() < (user.shinyCharmActive ? 1 / 409.6 : 1 / 4096);
+        const spawn = { species, shiny, spawnedAt: Date.now() };
+        this.activeSpawns.set(channelId, spawn);
+        events.push({ type: "SPAWN", channelId, spawn });
+      } else {
+        this.db.prepare(`UPDATE channel_state SET msg_count = ? WHERE channel_id = ?`).run(nextCount, channelId);
+      }
+    }
+
+    return events;
+  }
+
+  attemptCatch(channelId, userId, username, guess) {
+    this.pruneExpiredSpawns(Number(process.env.SPAWN_LIFETIME_MINUTES || 10));
+    const spawn = this.activeSpawns.get(channelId);
+    if (!spawn) return { ok: false, reason: "NO_SPAWN" };
+    if (!this.matchesSpecies(spawn.species.id, guess)) return { ok: false, reason: "WRONG_NAME" };
+
+    this.activeSpawns.delete(channelId);
+    this.ensureUser(userId, username);
+    const level = Math.floor(Math.random() * 25) + 1;
+    const caught = this.insertPokemonForUser(userId, spawn.species, level, spawn.shiny);
+    this.db.prepare(`UPDATE users SET coins = coins + 25 WHERE user_id = ?`).run(userId);
+    return { ok: true, caught, coinsEarned: 25 };
+  }
+
+  buyItem(userId, username, query) {
+    const item = findShopItem(this.db, query);
+    if (!item) return { ok: false, reason: "UNKNOWN_ITEM" };
+
+    const user = this.ensureUser(userId, username);
+    if (user.coins < item.price) {
+      return { ok: false, reason: "INSUFFICIENT_COINS", item, coins: user.coins };
+    }
+
+    const tx = this.db.transaction(() => {
+      this.db.prepare(`UPDATE users SET coins = coins - ? WHERE user_id = ?`).run(item.price, userId);
+      this.db
+        .prepare(
+          `INSERT INTO user_items (user_id, item_id, quantity) VALUES (?, ?, 1)
+           ON CONFLICT(user_id, item_id) DO UPDATE SET quantity = quantity + 1`
+        )
+        .run(userId, item.id);
+    });
+    tx();
+
+    return { ok: true, item, remainingCoins: user.coins - item.price };
+  }
+
+  useItem(channelId, userId, username, query) {
+    const item = findShopItem(this.db, query);
+    if (!item) return { ok: false, reason: "UNKNOWN_ITEM" };
+
+    const user = this.ensureUser(userId, username);
+    if ((user.items[item.id] || 0) <= 0) return { ok: false, reason: "NO_ITEM", item };
+
+    const events = [];
+    if (item.id === "rare_candy") {
+      const selected = user.pokemon.find((p) => p.slot === user.selectedSlot);
+      if (!selected) return { ok: false, reason: "NO_SELECTED_POKEMON" };
+      this.db
+        .prepare(`UPDATE user_items SET quantity = quantity - 1 WHERE user_id = ? AND item_id = ?`)
+        .run(userId, item.id);
+      this.applyLevelUp(userId, selected, events);
+      return { ok: true, message: `🍬 Used **Rare Candy** on **${selected.name}**!`, events };
+    }
+
+    if (item.id === "xp_blocker") {
+      const selected = user.pokemon.find((p) => p.slot === user.selectedSlot);
+      if (!selected) return { ok: false, reason: "NO_SELECTED_POKEMON" };
+      const nextBlocked = selected.xpBlocked ? 0 : 1;
+      this.db.prepare(`UPDATE pokemon SET xp_blocked = ? WHERE id = ?`).run(nextBlocked, selected.id);
+      return {
+        ok: true,
+        message: nextBlocked
+          ? `🛑 XP Blocker **enabled** on **${selected.name}** (\`#${selected.slot}\`).`
+          : `▶️ XP Blocker **disabled** on **${selected.name}** (\`#${selected.slot}\`).`,
+        events,
+      };
+    }
+
+    if (item.id === "incense") {
+      this.getChannelState(channelId);
+      this.db
+        .prepare(`UPDATE user_items SET quantity = quantity - 1 WHERE user_id = ? AND item_id = ?`)
+        .run(userId, item.id);
+      this.db
+        .prepare(`UPDATE channel_state SET incense_spawns_left = incense_spawns_left + 5 WHERE channel_id = ?`)
+        .run(channelId);
+      return { ok: true, message: `🕯️ **Incense** lit for the next **5** spawns in this channel!`, events };
+    }
+
+    if (item.id === "shiny_charm") {
+      const nextCharm = user.shinyCharmActive ? 0 : 1;
+      this.db.prepare(`UPDATE users SET shiny_charm_active = ? WHERE user_id = ?`).run(nextCharm, userId);
+      return {
+        ok: true,
+        message: nextCharm ? `✨ **Shiny Charm** activated.` : `✨ **Shiny Charm** deactivated.`,
+        events,
+      };
+    }
+
+    return { ok: false, reason: "UNSUPPORTED_ITEM", item };
+  }
+
+  getActiveTradeForUser(userId) {
+    for (const trade of this.trades.values()) {
+      if (trade.userA === userId || trade.userB === userId) return trade;
+    }
+    return null;
+  }
+
+  startTrade(channelId, userA, userB) {
+    if (userA === userB) return { ok: false, reason: "SELF_TRADE" };
+    if (this.getActiveTradeForUser(userA) || this.getActiveTradeForUser(userB)) {
+      return { ok: false, reason: "ALREADY_IN_TRADE" };
+    }
+    const id = String(this.nextTradeId++);
+    const trade = {
+      id,
+      channelId,
+      userA,
+      userB,
+      offerA: { slots: [], coins: 0 },
+      offerB: { slots: [], coins: 0 },
+    };
+    this.trades.set(id, trade);
+    return { ok: true, trade };
+  }
+
+  addTradePokemon(userId, slot) {
+    const trade = this.getActiveTradeForUser(userId);
+    if (!trade) return { ok: false, reason: "NO_ACTIVE_TRADE" };
+    const user = this.ensureUser(userId);
+    const poke = user.pokemon.find((p) => p.slot === slot);
+    if (!poke) return { ok: false, reason: "POKEMON_NOT_FOUND" };
+    if (poke.favorite) return { ok: false, reason: "FAVORITED" };
+
+    const offer = trade.userA === userId ? trade.offerA : trade.offerB;
+    if (offer.slots.includes(slot)) return { ok: false, reason: "ALREADY_OFFERED" };
+    offer.slots.push(slot);
+    return { ok: true, trade, pokemon: poke };
+  }
+
+  setTradeCoins(userId, amount) {
+    const trade = this.getActiveTradeForUser(userId);
+    if (!trade) return { ok: false, reason: "NO_ACTIVE_TRADE" };
+    if (!Number.isInteger(amount) || amount < 0) return { ok: false, reason: "INVALID_AMOUNT" };
+    const user = this.ensureUser(userId);
+    if (user.coins < amount) return { ok: false, reason: "INSUFFICIENT_COINS" };
+
+    const offer = trade.userA === userId ? trade.offerA : trade.offerB;
+    offer.coins = amount;
+    return { ok: true, trade };
+  }
+
+  executeTrade(tradeId) {
+    const trade = this.trades.get(tradeId);
+    if (!trade) return { ok: false, reason: "NO_ACTIVE_TRADE" };
+
+    const userA = this.ensureUser(trade.userA);
+    const userB = this.ensureUser(trade.userB);
+    if (userA.coins < trade.offerA.coins || userB.coins < trade.offerB.coins) {
+      return { ok: false, reason: "INSUFFICIENT_COINS" };
+    }
+
+    const pokeA = trade.offerA.slots.map((s) => userA.pokemon.find((p) => p.slot === s));
+    const pokeB = trade.offerB.slots.map((s) => userB.pokemon.find((p) => p.slot === s));
+    if (pokeA.some((p) => !p) || pokeB.some((p) => !p)) {
+      return { ok: false, reason: "POKEMON_MISSING" };
+    }
+
+    const tx = this.db.transaction(() => {
+      this.db.prepare(`UPDATE users SET coins = coins - ? WHERE user_id = ?`).run(trade.offerA.coins, trade.userA);
+      this.db.prepare(`UPDATE users SET coins = coins + ? WHERE user_id = ?`).run(trade.offerA.coins, trade.userB);
+      this.db.prepare(`UPDATE users SET coins = coins - ? WHERE user_id = ?`).run(trade.offerB.coins, trade.userB);
+      this.db.prepare(`UPDATE users SET coins = coins + ? WHERE user_id = ?`).run(trade.offerB.coins, trade.userA);
+
+      const reassign = (rows, newOwnerId) => {
+        for (const p of rows) {
+          const dest = this.db
+            .prepare(`SELECT next_slot, selected_slot FROM users WHERE user_id = ?`)
+            .get(newOwnerId);
+          const newSlot = dest.next_slot;
+          this.db
+            .prepare(`UPDATE pokemon SET user_id = ?, slot = ?, xp_blocked = 0 WHERE id = ?`)
+            .run(newOwnerId, newSlot, p.id);
+          this.db.prepare(`UPDATE users SET next_slot = ? WHERE user_id = ?`).run(newSlot + 1, newOwnerId);
+          if (dest.selected_slot === null) {
+            this.db.prepare(`UPDATE users SET selected_slot = ? WHERE user_id = ?`).run(newSlot, newOwnerId);
+          }
+          this.db
+            .prepare(`INSERT OR IGNORE INTO dex_caught (user_id, dex) VALUES (?, ?)`)
+            .run(newOwnerId, p.dex);
+        }
+      };
+
+      reassign(pokeA, trade.userB);
+      reassign(pokeB, trade.userA);
+    });
+
+    tx();
+    this.trades.delete(tradeId);
+    return { ok: true, trade, pokeA, pokeB };
+  }
+
+  cancelTradeForUser(userId) {
+    const trade = this.getActiveTradeForUser(userId);
+    if (!trade) return null;
+    this.trades.delete(trade.id);
+    return trade;
+  }
+}

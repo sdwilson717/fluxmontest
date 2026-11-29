@@ -1,0 +1,17 @@
+services:
+  fluxmon:
+    build: .
+    container_name: fluxmon
+    restart: unless-stopped
+    env_file:
+      - .env
+    volumes:
+      - ./data-master:/data/poketwo-data:ro
+      - ./data:/data/db
+    environment:
+      - ALLOWED_CATEGORY_ID=${ALLOWED_CATEGORY_ID:-}
+      - ALLOWED_CHANNEL_IDS=${ALLOWED_CHANNEL_IDS:-}
+      - SPAWN_INTERVAL_SECONDS=${SPAWN_INTERVAL_SECONDS:-300}
+      - SPAWN_INTERVAL_CHANCE=${SPAWN_INTERVAL_CHANCE:-0.4}
+      - SPAWN_REQUIRE_RECENT_ACTIVITY=${SPAWN_REQUIRE_RECENT_ACTIVITY:-true}
+      - SPAWN_MAX_IDLE_MINUTES=${SPAWN_MAX_IDLE_MINUTES:-10}
